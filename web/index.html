@@ -23,6 +23,10 @@ a { color: var(--accent); }
 .ctrl-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 10px; }
 .ctrl-bar select { font-size: 13px; padding: 5px 10px; color: var(--muted); }
 .ctrl-bar select:not([data-default="1"]) { color: var(--text); border-color: var(--accent); }
+.ctrl-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; padding: 5px 10px; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; user-select: none; }
+.ctrl-toggle[data-default="0"] { color: var(--text); border-color: var(--accent); }
+.ctrl-toggle[data-disabled="1"] { opacity: .5; cursor: default; }
+.ctrl-toggle input { margin: 0; accent-color: var(--accent); }
 button, select { max-width: 100%; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; }
 button { cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; margin-left: auto; }
@@ -83,6 +87,7 @@ h1{font-size:30px;letter-spacing:-1px}
       <option value="64">Listener: Male</option>
     </select>
     <select id="variant" disabled hidden data-default="1" aria-label="Target variant"></select>
+    <label id="html-wrap" class="ctrl-toggle" data-default="1" data-disabled="1" title="Preserve Telegram HTML tags (&lt;b&gt;, &lt;i&gt;, &lt;a&gt;, &lt;code&gt;, &lt;pre&gt;, &lt;emoji&gt;)"><input type="checkbox" id="html" disabled> Preserve HTML</label>
   </div>
   <div id="dl" hidden></div>
   <div id="status" role="status">Loading…</div>
@@ -166,7 +171,7 @@ async function instantiate(m, name) {
 
 <script id="worker-src" type="text/plain">
 // Translation worker: keeps core loaded once and caches raw decompressed language packs on the JS side,
-// swapping the active tinytranslate_translator in WASM so linear memory stays compact across all 132 pairs.
+// swapping the active tinytranslate_translator in WASM so linear memory stays compact across all language pairs.
 let x = null, corePtr = 0, trPtr = 0, activePair = "";
 const langBufs = {}; // lang -> Uint8Array (raw <lang>.ttpack: vocab + Q4 embeddings + emb_in_proj, shared by in & out)
 const inBufs = {};   // lang -> Uint8Array (raw <lang>_in.ttpack: private encoder)
@@ -235,7 +240,7 @@ onmessage = async ev => {
       const inp = put(utf8);
       const t0 = performance.now();
       try {
-        const s = x.tinytranslate_stream_new(trPtr, inp[0], inp[1], 1, 4, m.ctrl || 0);
+        const s = x.tinytranslate_stream_new(trPtr, inp[0], inp[1], m.html ? 1 : 0, 4, m.ctrl || 0);
         if (!s) throw new Error("could not start translation stream");
         let last = "", steps = 0, firstMs = 0, lastEmit = 0;
         try {
@@ -392,10 +397,10 @@ const VARIANTS = {
   fr: [[0, "France (Default)"], [1, "Canada (Québec)"]],
 };
 
-async function fetchModelFile(name) {
-  const r = await fetch(name + ".gz?v=61229-links");
+async function fetchModelFile(name, signal) {
+  const r = await fetch(name + ".gz?v=61229-links", { signal });
   if (r.ok) return r;
-  const plain = await fetch(name + "?v=61229-links");
+  const plain = await fetch(name + "?v=61229-links", { signal });
   if (!plain.ok) throw new Error(`${name}: ${plain.status} ${plain.statusText}`);
   return plain;
 }
@@ -436,83 +441,135 @@ function engineWorker(id) {
 let worker = null, ready = false, activeThreads = 1, reqId = 0, lastOutput = "";
 const loaded = { core: false, lang: {}, in: {}, out: {} };
 const inflight = {};
+const dlProgress = new Map();
+let dlAborted = false;
 
-async function downloadAndSend(key, file, label, estMb, postMsg) {
+function renderDownloads() {
+  if (dlAborted) return;
+  const dl = $("dl");
+  if (dlProgress.size === 0) {
+    dl.hidden = true;
+    return;
+  }
+  dl.hidden = false;
+  let got = 0, total = 0, active = 0, single = null;
+  for (const entry of dlProgress.values()) {
+    if (!entry.done) active++;
+    got += entry.got;
+    total += entry.total;
+    single = entry;
+  }
+  if (dlProgress.size === 1 && single) {
+    if (single.phase === "unpack") { dl.innerHTML = `Unpacking ${esc(single.label)}…`; return; }
+    if (single.phase === "load") { dl.innerHTML = `Loading ${esc(single.label)}…`; return; }
+    dl.innerHTML = `Downloading ${esc(single.label)}… <progress value="${got}" max="${total || 1}"></progress> ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`;
+    return;
+  }
+  const verb = active === 0 ? "Loading" : "Downloading";
+  dl.innerHTML = `${verb} ${dlProgress.size} model packs… <progress value="${got}" max="${total || 1}"></progress> ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`;
+}
+
+async function downloadAndSend(key, file, label, estMb, postMsg, signal) {
   if (key === "core" ? loaded.core : loaded[key.split(":")[0]][key.split(":")[1]]) return;
   if (inflight[key]) return inflight[key];
   let resolveDone, rejectDone;
   const p = new Promise((res, rej) => { resolveDone = res; rejectDone = rej; });
   inflight[key] = p;
-  const dl = $("dl");
-  dl.hidden = false;
-  const show = (a, b) => {
-    dl.innerHTML = `Downloading ${esc(label)}… <progress value="${a}" max="${b || 1}"></progress> ${(a / 1e6).toFixed(1)} / ${(b / 1e6).toFixed(1)} MB`;
-  };
+  const entry = { label, got: 0, total: estMb * 1e6, phase: "dl", done: false };
+  dlProgress.set(key, entry);
+  renderDownloads();
   try {
-    const r = await fetchModelFile(BASE + file);
-    const total = +r.headers.get("content-length") || estMb * 1e6;
+    const r = await fetchModelFile(BASE + file, signal);
+    entry.total = +r.headers.get("content-length") || estMb * 1e6;
     const rd = r.body.getReader(), parts = [];
-    let got = 0;
-    show(0, total);
+    renderDownloads();
     for (;;) {
       const { done, value } = await rd.read();
       if (done) break;
       parts.push(value);
-      got += value.length;
-      show(got, total);
+      entry.got += value.length;
+      if (entry.got > entry.total) entry.total = entry.got;
+      renderDownloads();
     }
-    dl.innerHTML = `Unpacking ${esc(label)}…`;
+    entry.got = entry.total;
+    entry.done = true;
+    entry.phase = "unpack";
+    renderDownloads();
     const buf = await gunzip(await new Blob(parts).arrayBuffer());
-    dl.innerHTML = `Loading ${esc(label)}…`;
+    entry.phase = "load";
+    renderDownloads();
     waiters[key] = { resolve: resolveDone, reject: rejectDone };
     postMsg(buf);
     await p;
   } catch (err) {
-    dl.innerHTML = `Could not load ${esc(label)}: ${esc(err.message)}`;
+    if (!dlAborted && err?.name !== "AbortError") {
+      dlAborted = true;
+      $("dl").hidden = false;
+      $("dl").innerHTML = `Could not load ${esc(label)}: ${esc(err.message)}`;
+    }
     throw err;
   } finally {
     delete inflight[key];
+    if (Object.keys(inflight).length === 0) dlProgress.clear();
   }
   return p;
 }
 
 const waiters = {};
 
+function rejectWaiters(err) {
+  const e = err instanceof Error ? err : new Error(String(err));
+  for (const k of Object.keys(waiters)) {
+    waiters[k].reject(e);
+    delete waiters[k];
+  }
+}
+
 async function ensureModels(src, tgt) {
+  dlAborted = false;
+  const ac = new AbortController();
+  const tasks = [];
   if (!loaded.core) {
-    await downloadAndSend("core", "core.ttpack", "core", 27.8, buf => {
+    tasks.push(downloadAndSend("core", "core.ttpack", "core", 27.8, buf => {
       worker.postMessage({ type: "core", buf }, [buf]);
-    });
+    }, ac.signal));
   }
   if (!loaded.lang[src]) {
     const ln = LANGS.find(l => l.code === src)?.name || src;
-    await downloadAndSend("lang:" + src, `${src}.ttpack`, `${ln} embeddings`, 3.2, buf => {
+    tasks.push(downloadAndSend("lang:" + src, `${src}.ttpack`, `${ln} embeddings`, 3.2, buf => {
       worker.postMessage({ type: "pack", kind: "lang", lang: src, buf }, [buf]);
-    });
+    }, ac.signal));
   }
   if (!loaded.in[src]) {
     const ln = LANGS.find(l => l.code === src)?.name || src;
-    await downloadAndSend("in:" + src, `${src}_in.ttpack`, `${ln} input`, 7.7, buf => {
+    tasks.push(downloadAndSend("in:" + src, `${src}_in.ttpack`, `${ln} input`, 7.7, buf => {
       worker.postMessage({ type: "pack", kind: "in", lang: src, buf }, [buf]);
-    });
+    }, ac.signal));
   }
   if (!loaded.lang[tgt]) {
     const ln = LANGS.find(l => l.code === tgt)?.name || tgt;
-    await downloadAndSend("lang:" + tgt, `${tgt}.ttpack`, `${ln} embeddings`, 3.2, buf => {
+    tasks.push(downloadAndSend("lang:" + tgt, `${tgt}.ttpack`, `${ln} embeddings`, 3.2, buf => {
       worker.postMessage({ type: "pack", kind: "lang", lang: tgt, buf }, [buf]);
-    });
+    }, ac.signal));
   }
   if (!loaded.out[tgt]) {
     const ln = LANGS.find(l => l.code === tgt)?.name || tgt;
-    await downloadAndSend("out:" + tgt, `${tgt}_out.ttpack`, `${ln} output`, 7.9, buf => {
+    tasks.push(downloadAndSend("out:" + tgt, `${tgt}_out.ttpack`, `${ln} output`, 7.9, buf => {
       worker.postMessage({ type: "pack", kind: "out", lang: tgt, buf }, [buf]);
-    });
+    }, ac.signal));
+  }
+  try {
+    await Promise.all(tasks);
+  } catch (err) {
+    ac.abort();
+    throw err;
   }
   $("dl").hidden = true;
 }
 
 function setBusy(b) {
-  ["src", "tgt", "swap", "formality", "spk", "add", "variant", "go"].forEach(id => $(id).disabled = b);
+  ["src", "tgt", "swap", "formality", "spk", "add", "variant", "html", "go"].forEach(id => $(id).disabled = b);
+  $("html-wrap").dataset.disabled = b ? "1" : "0";
 }
 
 function syncCtrlHighlight() {
@@ -520,6 +577,7 @@ function syncCtrlHighlight() {
     const el = $(id);
     el.dataset.default = el.value === "0" ? "1" : "0";
   });
+  $("html-wrap").dataset.default = $("html").checked ? "0" : "1";
 }
 
 function updateVariants() {
@@ -567,13 +625,14 @@ async function runTranslate() {
   const src = $("src").value, tgt = $("tgt").value;
   if (src === tgt) { renderOutput(text); status("Source and target languages are the same."); return; }
   const ctrl = (+$("formality").value) | (+$("spk").value) | (+$("add").value) | (((+$("variant").value || 0) & 7) << 7);
+  const html = $("html").checked ? 1 : 0;
   const id = ++reqId;
   setBusy(true);
   try {
     status("Preparing translation…");
     await ensureModels(src, tgt);
     status("Translating…");
-    worker.postMessage({ type: "translate", id, src, tgt, text, ctrl });
+    worker.postMessage({ type: "translate", id, src, tgt, text, ctrl, html });
   } catch (err) {
     setBusy(false);
     status("Error: " + esc(err.message || err));
@@ -612,7 +671,7 @@ function onWorker(ev) {
     status(`Done in ${m.ms.toFixed(0)} ms (${activeThreads}T · ${m.steps} tok${tps}${firstInfo}${loadInfo}).`);
   } else if (m.type === "error") {
     setBusy(false);
-    for (const k of Object.keys(waiters)) { waiters[k].reject(new Error(m.text)); delete waiters[k]; }
+    rejectWaiters(m.text);
     status("Error: " + esc(m.text));
   }
 }
@@ -625,9 +684,11 @@ async function boot() {
   try {
     $("src").value = localStorage.getItem("tinytranslate.src") || "en";
     $("tgt").value = localStorage.getItem("tinytranslate.tgt") || "ru";
+    $("html").checked = localStorage.getItem("tinytranslate.html") === "1";
   } catch {
     $("src").value = "en";
     $("tgt").value = "ru";
+    $("html").checked = false;
   }
   if (!$("src").value) $("src").value = "en";
   if (!$("tgt").value) $("tgt").value = "ru";
@@ -640,7 +701,7 @@ async function boot() {
     threads > 1 ? pick("tinytranslate-mt").catch(() => null) : null,
   ]);
   worker = engineWorker("worker-src");
-  worker.onerror = () => { setBusy(false); status("Worker failed. Reload to retry."); };
+  worker.onerror = () => { setBusy(false); rejectWaiters("Worker failed"); status("Worker failed. Reload to retry."); };
   worker.onmessage = onWorker;
   worker.postMessage(
     { type: "init", wasm, mt, threads, helper: $("helper-src").textContent },
@@ -679,6 +740,10 @@ $("in").addEventListener("keydown", ev => {
 });
 $("go").onclick = runTranslate;
 ["formality", "spk", "add", "variant"].forEach(id => $(id).onchange = syncCtrlHighlight);
+$("html").onchange = () => {
+  try { localStorage.setItem("tinytranslate.html", $("html").checked ? "1" : "0"); } catch {}
+  syncCtrlHighlight();
+};
 $("copy").onclick = async () => {
   if (!lastOutput) return;
   try {
