@@ -10,6 +10,90 @@ use crate::compat::tag_tok;
 
 pub const NL_TOKEN: &str = "<nl>";
 
+pub(crate) fn parse_html_tag(s: &str) -> Option<(usize, bool, bool)> {
+    if !s.starts_with('<') {
+        return None;
+    }
+    let gt = s.find('>')?;
+    let inner = &s[1..gt];
+    if inner.is_empty() || inner.contains('<') || inner.contains('\n') {
+        return None;
+    }
+    let is_close = inner.starts_with('/');
+    let after_slash = if is_close { &inner[1..] } else { inner };
+    if !after_slash.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let name = after_slash
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or("");
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    if is_close && after_slash.trim_end() != name {
+        return None;
+    }
+    let is_self_closing = !is_close && inner.trim_end().ends_with('/');
+    Some((gt + 1, is_close, is_self_closing))
+}
+
+fn is_known_model_or_html_tag(tag: &str) -> bool {
+    let Some((len, is_close, _)) = parse_html_tag(tag) else {
+        return false;
+    };
+    if len != tag.len() {
+        return false;
+    }
+    let after_slash = if is_close { &tag[2..tag.len() - 1] } else { &tag[1..tag.len() - 1] };
+    let name = after_slash
+        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+        .next()
+        .unwrap_or("");
+    let is_slot = matches!(name.as_bytes(), [b'e' | b'u' | b'a' | b'p' | b't', d] if d.is_ascii_digit())
+        || matches!(name.as_bytes(), [b'e' | b'u' | b'a' | b't', d1, d2] if d1.is_ascii_digit() && d2.is_ascii_digit());
+    is_slot
+        || matches!(
+            name,
+            "nl" | "bqe"
+                | "b"
+                | "i"
+                | "u"
+                | "s"
+                | "a"
+                | "code"
+                | "pre"
+                | "spoiler"
+                | "blockquote"
+                | "emoji"
+                | "tg-spoiler"
+                | "tg-emoji"
+                | "tg-hashtag"
+        )
+}
+
+fn update_code_depth(tag: &str, code_depth: &mut usize) {
+    match tag {
+        "<code>" | "<pre>" => *code_depth += 1,
+        "</code>" | "</pre>" => *code_depth = code_depth.saturating_sub(1),
+        _ if tag.starts_with("<p") && tag.len() == 4 && tag.as_bytes()[2].is_ascii_digit() => {
+            *code_depth += 1;
+        }
+        _ if tag.starts_with("</p") && tag.len() == 5 && tag.as_bytes()[3].is_ascii_digit() => {
+            *code_depth = code_depth.saturating_sub(1);
+        }
+        _ => {}
+    }
+}
+
+fn is_e_tag(tag: &str) -> bool {
+    tag.starts_with("<e")
+        && tag.ends_with('>')
+        && tag.len() >= 4
+        && tag.len() <= 5
+        && tag.as_bytes()[2..tag.len() - 1].iter().all(u8::is_ascii_digit)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct EntityMap {
     pub atomic: Vec<(String, String)>,
@@ -410,20 +494,12 @@ pub fn encode_for_model(text: &str, is_html: bool) -> (String, EntityMap) {
     let mut code_depth = 0usize;
     let bytes = s.as_bytes();
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(gt_rel) = s[i..].find('>') {
-                let tag = &s[i..i + gt_rel + 1];
-                if is_html {
-                    match tag {
-                        "<code>" | "<pre>" => code_depth += 1,
-                        "</code>" | "</pre>" => code_depth = code_depth.saturating_sub(1),
-                        _ if tag.starts_with("<p") && tag.len()==4 && tag.as_bytes()[2].is_ascii_digit() => code_depth += 1,
-                        _ if tag.starts_with("</p") && tag.len()==5 && tag.as_bytes()[3].is_ascii_digit() => code_depth = code_depth.saturating_sub(1),
-                        _ => (),
-                    }
-                }
+        if is_html && bytes[i] == b'<' {
+            if let Some((tlen, _, _)) = parse_html_tag(&s[i..]) {
+                let tag = &s[i..i + tlen];
+                update_code_depth(tag, &mut code_depth);
                 final_out.push_str(tag);
-                i += gt_rel + 1;
+                i += tlen;
                 continue;
             }
         }
@@ -550,19 +626,15 @@ pub fn normalize_input_apostrophes(encoded_text: &str, src_lang: &str) -> String
 
     while i < n {
         if chars[i] == '<' {
-            // Preserve placeholder/HTML tags verbatim and track <code>/<pre>/<pN> depth
+            // Preserve known placeholder/HTML tags verbatim and track <code>/<pre>/<pN> depth
             if let Some(rel_gt) = chars[i..].iter().position(|&c| c == '>') {
                 let tag: String = chars[i..=i + rel_gt].iter().collect();
-                match tag.as_str() {
-                    "<code>" | "<pre>" => code_depth += 1,
-                    "</code>" | "</pre>" => code_depth = code_depth.saturating_sub(1),
-                    t if t.starts_with("<p") && t.len() == 4 && t.as_bytes()[2].is_ascii_digit() => code_depth += 1,
-                    t if t.starts_with("</p") && t.len() == 5 && t.as_bytes()[3].is_ascii_digit() => code_depth = code_depth.saturating_sub(1),
-                    _ => {}
+                if is_known_model_or_html_tag(&tag) {
+                    update_code_depth(&tag, &mut code_depth);
+                    out.push_str(&tag);
+                    i += rel_gt + 1;
+                    continue;
                 }
-                out.push_str(&tag);
-                i += rel_gt + 1;
-                continue;
             }
         }
         let c = chars[i];
@@ -676,32 +748,32 @@ pub fn protect_oov_unicode(
     // Fast path: skip allocation when nothing needs OOV protection, ideographic-space normalization, or adjacent <eN> merging
     let mut any_work = false;
     let mut prev_was_e = false;
+    let mut scan_code_depth = 0usize;
     {
         let b = encoded_text.as_bytes();
         let mut k = 0usize;
         while k < b.len() {
             if b[k] == b'<' {
-                if let Some(gt) = encoded_text[k..].find('>') {
-                    let tag = &encoded_text[k..k + gt + 1];
-                    let is_e_tag = tag.starts_with("<e")
-                        && tag.len() >= 4
-                        && tag.len() <= 5
-                        && tag.as_bytes()[2..tag.len() - 1].iter().all(|x| x.is_ascii_digit());
-                    if is_e_tag {
-                        if prev_was_e {
-                            any_work = true;
-                            break;
+                if let Some((tlen, _, _)) = parse_html_tag(&encoded_text[k..]) {
+                    let tag = &encoded_text[k..k + tlen];
+                    if is_known_model_or_html_tag(tag) {
+                        update_code_depth(tag, &mut scan_code_depth);
+                        if scan_code_depth == 0 && is_e_tag(tag) {
+                            if prev_was_e {
+                                any_work = true;
+                                break;
+                            }
+                            prev_was_e = true;
+                        } else {
+                            prev_was_e = false;
                         }
-                        prev_was_e = true;
-                    } else {
-                        prev_was_e = false;
+                        k += tlen;
+                        continue;
                     }
-                    k += gt + 1;
-                    continue;
                 }
             }
             let Some(c) = encoded_text[k..].chars().next() else { break };
-            if (norm_ideographic_space && c == '\u{3000}') || needs_oov(c) {
+            if scan_code_depth == 0 && ((norm_ideographic_space && c == '\u{3000}') || needs_oov(c)) {
                 any_work = true;
                 break;
             }
@@ -724,24 +796,17 @@ pub fn protect_oov_unicode(
         }
     }
 
-    let is_e_tag_fn = |tag: &str| -> bool {
-        tag.starts_with("<e")
-            && tag.len() >= 4
-            && tag.len() <= 5
-            && tag.as_bytes()[2..tag.len() - 1].iter().all(|x| x.is_ascii_digit())
-    };
-
     let consume_oov_or_e = |pos: usize| -> Option<(usize, String, bool)> {
         if pos >= encoded_text.len() {
             return None;
         }
         let b = encoded_text.as_bytes();
         if b[pos] == b'<' {
-            if let Some(gt) = encoded_text[pos..].find('>') {
-                let tag = &encoded_text[pos..pos + gt + 1];
-                if is_e_tag_fn(tag) {
+            if let Some((tlen, _, _)) = parse_html_tag(&encoded_text[pos..]) {
+                let tag = &encoded_text[pos..pos + tlen];
+                if is_e_tag(tag) {
                     if let Some(orig) = e_lookup.get(tag) {
-                        return Some((pos + gt + 1, orig.clone(), true));
+                        return Some((pos + tlen, orig.clone(), true));
                     }
                 }
             }
@@ -809,18 +874,14 @@ pub fn protect_oov_unicode(
             }
         }
         if bytes[i] == b'<' {
-            if let Some(gt_rel) = encoded_text[i..].find('>') {
-                let tag = &encoded_text[i..i + gt_rel + 1];
-                match tag {
-                    "<code>" | "<pre>" => code_depth += 1,
-                    "</code>" | "</pre>" => code_depth = code_depth.saturating_sub(1),
-                    _ if tag.starts_with("<p") && tag.len() == 4 && tag.as_bytes()[2].is_ascii_digit() => code_depth += 1,
-                    _ if tag.starts_with("</p") && tag.len() == 5 && tag.as_bytes()[3].is_ascii_digit() => code_depth = code_depth.saturating_sub(1),
-                    _ => {}
+            if let Some((tlen, _, _)) = parse_html_tag(&encoded_text[i..]) {
+                let tag = &encoded_text[i..i + tlen];
+                if is_known_model_or_html_tag(tag) {
+                    update_code_depth(tag, &mut code_depth);
+                    out.push_str(tag);
+                    i += tlen;
+                    continue;
                 }
-                out.push_str(tag);
-                i += gt_rel + 1;
-                continue;
             }
         }
         let Some(c) = encoded_text[i..].chars().next() else { break };
@@ -893,17 +954,13 @@ pub fn split_into_chunks(text: &str, is_html: bool, max_chars: usize) -> Vec<(St
 
     while i < bytes.len() {
         if is_html && bytes[i] == b'<' {
-            if let Some(gt_rel) = trimmed[i..].find('>') {
-                let inner = trimmed[i + 1..i + gt_rel].trim();
-                if inner.starts_with('/') {
+            if let Some((tlen, is_close, is_self_closing)) = parse_html_tag(&trimmed[i..]) {
+                if is_close {
                     tag_depth = (tag_depth - 1).max(0);
-                } else if !inner.ends_with('/') && !inner.is_empty() {
-                    let first = inner.as_bytes()[0];
-                    if first.is_ascii_alphabetic() {
-                        tag_depth += 1;
-                    }
+                } else if !is_self_closing {
+                    tag_depth += 1;
                 }
-                i += gt_rel + 1;
+                i += tlen;
                 continue;
             }
         }
@@ -951,15 +1008,14 @@ pub fn split_into_chunks(text: &str, is_html: bool, max_chars: usize) -> Vec<(St
 
         while j < pb.len() {
             if is_html && pb[j] == b'<' {
-                if let Some(gt_rel) = p[j..].find('>') {
-                    let inner = p[j + 1..j + gt_rel].trim();
-                    if inner.starts_with('/') {
+                if let Some((tlen, is_close, is_self_closing)) = parse_html_tag(&p[j..]) {
+                    if is_close {
                         depth = (depth - 1).max(0);
-                    } else if !inner.ends_with('/') && !inner.is_empty() && inner.as_bytes()[0].is_ascii_alphabetic() {
+                    } else if !is_self_closing {
                         depth += 1;
                     }
-                    cur_chars += p[j..j + gt_rel + 1].chars().count();
-                    j += gt_rel + 1;
+                    cur_chars += p[j..j + tlen].chars().count();
+                    j += tlen;
                     continue;
                 }
             }
@@ -1146,5 +1202,40 @@ mod tests {
         let (e_yen, mut m_yen) = encode_for_model("500 ¥。", false);
         let g_yen = protect_oov_unicode(&e_yen, &mut m_yen, &ja_tok, &pt_tok, "ja");
         assert_eq!(g_yen, "500 <e0>。", "Currency ¥ should still be protected while 。 stays translatable");
+    }
+
+    #[test]
+    fn plain_text_angle_brackets_preserve_newlines_emojis_apostrophes_and_oov() {
+        let plain = "a < b\nc > d 🔥 don’t < don’t > <₽>";
+        let (enc, mut map) = encode_for_model(plain, false);
+        assert_eq!(enc, "a < b<nl>c > d <e0> don’t < don’t > <₽>");
+
+        let norm = normalize_input_apostrophes(&enc, "en");
+        assert_eq!(norm, "a < b<nl>c > d <e0> don't < don't > <₽>");
+
+        let make_tok = |pieces: &[&str]| {
+            let mut arena = Vec::new();
+            let mut offs = vec![0u32];
+            for _ in 0..crate::tokenizer::NUM_RESERVED {
+                offs.push(arena.len() as u32);
+            }
+            for p in pieces {
+                arena.extend_from_slice(p.as_bytes());
+                offs.push(arena.len() as u32);
+            }
+            let scores = vec![0.0f32; offs.len() - 1];
+            crate::tokenizer::Tokenizer::from_arena(arena, offs, scores, false)
+        };
+        let en_tok = make_tok(&["▁hello"]);
+        let guarded = protect_oov_unicode(&norm, &mut map, &en_tok, &en_tok, "en");
+        assert_eq!(guarded, "a < b<nl>c > d <e0> don't < don't > <<e1>>");
+        assert_eq!(decode_from_model(&guarded, &map), "a < b\nc > d 🔥 don't < don't > <₽>");
+
+        // Math/comparisons like `a < b\n\nc > d` in HTML mode must not lock tag_depth > 0.
+        let html_with_math = "<b>Hi</b> a < b\n\nc > d";
+        let chunks = split_into_chunks(html_with_math, true, 16);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, "<b>Hi</b> a < b");
+        assert_eq!(chunks[1].0, "c > d");
     }
 }
