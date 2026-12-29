@@ -171,15 +171,14 @@ fn subdivide_chunks_by_tokens(
         let mut i = 0usize;
         while i < bytes.len() {
             if is_html && bytes[i] == b'<' {
-                if let Some(gt) = ch[i..].find('>') {
-                    let full_tag = &ch[i..i + gt + 1];
-                    let inner = ch[i + 1..i + gt].trim();
-                    if inner.starts_with('/') {
+                if let Some((tlen, is_close, is_self_closing)) = crate::tg_html::parse_html_tag(&ch[i..]) {
+                    let full_tag = &ch[i..i + tlen];
+                    if is_close {
                         open_tags.pop();
-                    } else if !inner.ends_with('/') && !inner.is_empty() && inner.as_bytes()[0].is_ascii_alphabetic() {
+                    } else if !is_self_closing {
                         open_tags.push(String::from(full_tag));
                     }
-                    i += gt + 1;
+                    i += tlen;
                     continue;
                 }
             }
